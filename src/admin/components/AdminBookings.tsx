@@ -1,31 +1,44 @@
-import React, { useState, useMemo } from 'react';
-import { 
-  Calendar as CalendarIcon, 
-  List, 
-  Plus, 
-  Search, 
-  Edit3, 
-  Trash2, 
-  BedDouble, 
-  CalendarRange
+import React, { useState, useMemo, useCallback } from 'react';
+import {
+  Calendar as CalendarIcon,
+  List,
+  Plus,
+  Search,
+  Edit3,
+  Trash2,
+  BedDouble,
+  CalendarRange,
+  Lock,
+  Wrench,
+  X
 } from 'lucide-react';
-import { DayPicker } from 'react-day-picker';
+import { DayPicker, DayButtonProps } from 'react-day-picker';
 import { es } from 'date-fns/locale';
-import { 
-  startOfDay, 
-  parseISO, 
-  addMonths, 
-  subMonths, 
-  isWithinInterval, 
-  format, 
-  addDays, 
+import {
+  startOfDay,
+  parseISO,
+  addMonths,
+  subMonths,
+  format,
+  addDays,
+  subDays,
   differenceInCalendarDays,
   startOfMonth,
   endOfMonth
 } from 'date-fns';
-import { Booking, BookingInput } from '../../types';
-import { isTodayDate, formatDisplayDate, formatShortDate } from '../../lib/dates/calendarUtils';
+import { Booking, BookingInput, DayAvailabilityMode } from '../../types';
+import {
+  isTodayDate,
+  formatDisplayDate,
+  formatShortDate,
+  getDayOccupancy,
+  getDayOccupancyAriaLabel,
+  normalizeAvailabilityMode,
+  dateToYmd
+} from '../../lib/dates/calendarUtils';
 import { CalendarControls } from '../../components/Availability/CalendarControls';
+import { CalendarLegend } from '../../components/Availability/CalendarLegend';
+import { SplitDayCircle, MiniSplitCircle } from '../../components/Availability/SplitDayCircle';
 import { BookingModal } from './BookingModal';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -34,6 +47,13 @@ interface AdminBookingsProps {
   onSaveBooking: (booking: BookingInput, existingId?: string) => Promise<{ success: boolean; error: Error | null }>;
   onDeleteBooking: (id: string) => Promise<{ success: boolean; error: Error | null }>;
   loading?: boolean;
+}
+
+interface PrefillBookingData {
+  start_date?: string;
+  end_date?: string;
+  start_availability?: DayAvailabilityMode;
+  end_availability?: DayAvailabilityMode;
 }
 
 export const AdminBookings: React.FC<AdminBookingsProps> = ({
@@ -47,63 +67,104 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
   const [filter, setFilter] = useState<'all' | 'upcoming' | 'past'>('all');
   const [searchTerm, setSearchTerm] = useState('');
 
+  // Selected day detail panel (used when a day is partially occupied or shared by 2 bookings)
+  const [selectedDayStr, setSelectedDayStr] = useState<string | null>(null);
+
   // Modals state
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingBooking, setEditingBooking] = useState<Booking | null>(null);
-  const [prefillDates, setPrefillDates] = useState<{ start_date?: string; end_date?: string } | undefined>(undefined);
-  
+  const [prefillData, setPrefillData] = useState<PrefillBookingData | undefined>(undefined);
+
   const [deletingBooking, setDeletingBooking] = useState<Booking | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const todayStr = useMemo(() => dateToYmd(new Date()), []);
 
   // Handlers for month navigation
   const handlePrevMonth = () => setCurrentMonth(subMonths(currentMonth, 1));
   const handleNextMonth = () => setCurrentMonth(addMonths(currentMonth, 1));
   const handleResetToday = () => setCurrentMonth(new Date());
 
-  // Find a booking covering a specific day
-  const findBookingForDate = (date: Date): Booking | undefined => {
-    const target = startOfDay(date);
-    return bookings.find((b) => {
-      try {
-        const start = startOfDay(parseISO(b.start_date));
-        const end = startOfDay(parseISO(b.end_date));
-        return isWithinInterval(target, { start, end });
-      } catch {
-        return false;
+  // Day click handler on the admin calendar
+  const handleDayClick = useCallback(
+    (date: Date) => {
+      const dateStr = dateToYmd(date);
+      const occ = getDayOccupancy(dateStr, bookings);
+
+      // 1. Completely free day -> open modal directly to create new booking
+      if (occ.allBookings.length === 0) {
+        setSelectedDayStr(null);
+        const start = format(date, 'yyyy-MM-dd');
+        const end = format(addDays(date, 2), 'yyyy-MM-dd');
+        setEditingBooking(null);
+        setPrefillData({
+          start_date: start,
+          end_date: end,
+          start_availability: 'full',
+          end_availability: 'full',
+        });
+        setIsModalOpen(true);
+        return;
       }
-    });
-  };
 
-  // Day click handler on the calendar
-  const handleDayClick = (date: Date) => {
-    const existing = findBookingForDate(date);
-    if (existing) {
-      setEditingBooking(existing);
-      setPrefillDates(undefined);
-      setIsModalOpen(true);
-    } else {
-      const start = format(date, 'yyyy-MM-dd');
-      const end = format(addDays(date, 2), 'yyyy-MM-dd'); // default 2 nights
-      setEditingBooking(null);
-      setPrefillDates({ start_date: start, end_date: end });
-      setIsModalOpen(true);
-    }
-  };
+      // 2. Completely occupied by a single booking -> open modal directly to edit it
+      if (occ.visualState === 'busy' && occ.allBookings.length === 1) {
+        setSelectedDayStr(null);
+        setEditingBooking(occ.allBookings[0]);
+        setPrefillData(undefined);
+        setIsModalOpen(true);
+        return;
+      }
 
-  // Calendar DayPicker Modifiers: Reservado vs Libre
-  const modifiers = {
-    today: (date: Date) => isTodayDate(date),
-    booked: (date: Date) => Boolean(findBookingForDate(date)),
-    free: (date: Date) => !findBookingForDate(date),
-  };
+      // 3. Partially occupied day OR shared by 2 consecutive bookings -> show inline day actions
+      setSelectedDayStr((prev) => (prev === dateStr ? null : dateStr));
+    },
+    [bookings]
+  );
 
-  const modifiersClassNames = {
-    today: 'day-today',
-    booked: 'day-booked cursor-pointer hover:ring-2 hover:ring-rose-400',
-    free: 'day-free cursor-pointer hover:ring-2 hover:ring-emerald-400',
-  };
+  // Custom DayButton rendering split vertical circles
+  const calendarComponents = useMemo(() => {
+    const CustomAdminDayButton = ({ day, modifiers, className, style, onClick, ...buttonProps }: DayButtonProps) => {
+      const dateStr = dateToYmd(day.date);
+      const today = isTodayDate(day.date);
+      const occupancy = getDayOccupancy(dateStr, bookings);
+      const label = getDayOccupancyAriaLabel(day.date, occupancy, false);
+      const isSelected = selectedDayStr === dateStr;
+
+      return (
+        <button
+          {...buttonProps}
+          type="button"
+          className="rdp-day_button group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-terracotta-500 rounded-full"
+          style={style}
+          aria-label={label}
+          title={label}
+          onClick={(e) => {
+            onClick?.(e);
+            handleDayClick(day.date);
+          }}
+        >
+          <SplitDayCircle
+            dayNumber={day.date.getDate()}
+            occupancy={occupancy}
+            isPast={false}
+            isToday={today}
+            isSelected={isSelected}
+            interactive={true}
+          />
+        </button>
+      );
+    };
+
+    return { DayButton: CustomAdminDayButton };
+  }, [bookings, selectedDayStr, handleDayClick]);
+
+  // Selected day occupancy details (for partially occupied or shared dates)
+  const selectedDayInfo = useMemo(() => {
+    if (!selectedDayStr) return null;
+    const occ = getDayOccupancy(selectedDayStr, bookings);
+    return { dateStr: selectedDayStr, occupancy: occ };
+  }, [selectedDayStr, bookings]);
 
   // Bookings occurring in the currently viewed month
   const currentMonthBookings = useMemo(() => {
@@ -126,11 +187,9 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
   // Filtering for List View
   const filteredBookings = useMemo(() => {
     return bookings.filter((b) => {
-      // 1. Category filter
       if (filter === 'upcoming' && b.end_date < todayStr) return false;
       if (filter === 'past' && b.end_date >= todayStr) return false;
 
-      // 2. Search query filter
       if (searchTerm.trim()) {
         const query = searchTerm.toLowerCase();
         const matchesNotes = b.notes?.toLowerCase().includes(query) ?? false;
@@ -143,13 +202,54 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
     });
   }, [bookings, filter, searchTerm, todayStr]);
 
-  // Status badge helper: Reservado
-  const renderBadge = (_status?: Booking['status']) => {
+  // Status badge helper: distinguishes real bookings vs manual blocks vs maintenance
+  const renderBadge = (status?: Booking['status']) => {
+    if (status === 'blocked') {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-900 border border-amber-200">
+          <Lock className="w-3.5 h-3.5 text-amber-700" />
+          <span>Bloqueo manual</span>
+        </span>
+      );
+    }
+    if (status === 'maintenance') {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-800 border border-slate-200">
+          <Wrench className="w-3.5 h-3.5 text-slate-600" />
+          <span>Mantenimiento</span>
+        </span>
+      );
+    }
     return (
       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-100 text-rose-800 border border-rose-200">
         <BedDouble className="w-3.5 h-3.5 text-rose-600" />
         <span>Reservado</span>
       </span>
+    );
+  };
+
+  // Partial entry / exit summary pills
+  const renderPartialIndicators = (booking: Booking) => {
+    const startPartial = normalizeAvailabilityMode(booking.start_availability) === 'partial';
+    const endPartial = normalizeAvailabilityMode(booking.end_availability) === 'partial';
+
+    if (!startPartial && !endPartial) return null;
+
+    return (
+      <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+        {startPartial && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-timber-800 border border-emerald-200 text-[10px] font-semibold">
+            <MiniSplitCircle visualState="morning_free_afternoon_busy" className="w-3 h-3" />
+            <span>Entrada parcial</span>
+          </span>
+        )}
+        {endPartial && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-timber-800 border border-emerald-200 text-[10px] font-semibold">
+            <MiniSplitCircle visualState="morning_busy_afternoon_free" className="w-3 h-3" />
+            <span>Salida parcial</span>
+          </span>
+        )}
+      </div>
     );
   };
 
@@ -169,6 +269,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
     await onDeleteBooking(deletingBooking.id);
     setIsDeleting(false);
     setDeletingBooking(null);
+    setSelectedDayStr(null);
   };
 
   return (
@@ -180,7 +281,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
             Gestión de Reservas
           </h2>
           <p className="text-xs sm:text-sm text-timber-500 mt-0.5">
-            Consulta el calendario interactivo y gestiona las reservas de la casa
+            Consulta el calendario interactivo y gestiona días completos o parciales de la casa
           </p>
         </div>
 
@@ -219,7 +320,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
             type="button"
             onClick={() => {
               setEditingBooking(null);
-              setPrefillDates(undefined);
+              setPrefillData(undefined);
               setIsModalOpen(true);
             }}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-terracotta-600 hover:bg-terracotta-700 text-white text-xs sm:text-sm font-semibold shadow-sm transition-all active:scale-95"
@@ -247,35 +348,167 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
               infoText="Haz clic en cualquier día para crear o modificar una reserva"
             />
 
-            {/* Interactive DayPicker */}
+            {/* Interactive DayPicker with vertical split circles */}
             <div className="mt-4 flex justify-center overflow-x-auto py-2">
               <DayPicker
                 mode="single"
                 month={currentMonth}
                 onMonthChange={setCurrentMonth}
                 locale={es}
-                modifiers={modifiers}
-                modifiersClassNames={modifiersClassNames}
-                onDayClick={handleDayClick}
                 showOutsideDays={false}
+                components={calendarComponents}
                 className="w-full max-w-lg mx-auto"
               />
             </div>
 
-            {/* Calendar Legend: Reservado vs Libre */}
-            <div className="mt-6 pt-4 border-t border-sand-200 flex flex-wrap items-center justify-center gap-6 text-xs font-medium text-timber-700">
-              <div className="flex items-center gap-2">
-                <span className="w-3.5 h-3.5 rounded-full bg-emerald-100 border border-emerald-400" />
-                <span>Libre (Disponible)</span>
+            {/* Selected Day Actions Panel (for partially available or shared dates) */}
+            {selectedDayInfo && (
+              <div className="mt-4 p-4 sm:p-5 rounded-2xl bg-sand-50 border border-sand-300 space-y-3 animate-fadeIn">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <MiniSplitCircle visualState={selectedDayInfo.occupancy.visualState} size="md" />
+                    <div>
+                      <h4 className="font-serif text-base font-bold text-timber-950">
+                        {formatDisplayDate(selectedDayInfo.dateStr)}
+                      </h4>
+                      <p className="text-xs text-timber-600">
+                        Mañana:{' '}
+                        <strong className={selectedDayInfo.occupancy.morningOccupied ? 'text-rose-700' : 'text-emerald-700'}>
+                          {selectedDayInfo.occupancy.morningOccupied ? 'Ocupada' : 'Disponible'}
+                        </strong>
+                        {' · '}
+                        Tarde:{' '}
+                        <strong className={selectedDayInfo.occupancy.afternoonOccupied ? 'text-rose-700' : 'text-emerald-700'}>
+                          {selectedDayInfo.occupancy.afternoonOccupied ? 'Ocupada' : 'Disponible'}
+                        </strong>
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDayStr(null)}
+                    className="p-1.5 rounded-lg text-timber-500 hover:text-timber-900 hover:bg-sand-200/70 transition-colors"
+                    aria-label="Cerrar detalle del día"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Bookings sharing or partially occupying this day */}
+                <div className="space-y-2">
+                  {selectedDayInfo.occupancy.allBookings.map((b) => {
+                    const inMorning = selectedDayInfo.occupancy.morningBookings.some((m) => m.id === b.id);
+                    const inAfternoon = selectedDayInfo.occupancy.afternoonBookings.some((a) => a.id === b.id);
+                    const slotTag =
+                      inMorning && inAfternoon
+                        ? 'Día completo'
+                        : inMorning
+                        ? 'Mañana'
+                        : 'Tarde';
+
+                    return (
+                      <div
+                        key={b.id}
+                        className="p-3 rounded-xl bg-white border border-sand-200 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                            {renderBadge(b.status)}
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-sand-100 text-timber-800 border border-sand-200">
+                              Ocupa: {slotTag}
+                            </span>
+                          </div>
+                          <p className="text-xs sm:text-sm font-bold text-timber-950">
+                            {formatShortDate(b.start_date)} → {formatShortDate(b.end_date)}
+                          </p>
+                          {b.notes && (
+                            <p className="text-xs text-timber-600 truncate italic mt-0.5">
+                              "{b.notes}"
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingBooking(b);
+                              setPrefillData(undefined);
+                              setIsModalOpen(true);
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-sand-100 hover:bg-sand-200 text-timber-900 text-xs font-semibold inline-flex items-center gap-1 transition-colors"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Editar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingBooking(b)}
+                            className="p-1.5 rounded-xl text-rose-600 hover:bg-rose-50 transition-colors"
+                            title="Eliminar"
+                            aria-label="Eliminar reserva"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* 1-click button to chain a consecutive booking on the available half */}
+                {!selectedDayInfo.occupancy.afternoonOccupied && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const start = selectedDayInfo.dateStr;
+                      const end = format(addDays(parseISO(start), 2), 'yyyy-MM-dd');
+                      setEditingBooking(null);
+                      setPrefillData({
+                        start_date: start,
+                        end_date: end,
+                        start_availability: 'partial',
+                        end_availability: 'full',
+                      });
+                      setIsModalOpen(true);
+                    }}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold shadow-sm transition-colors"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>
+                      Nueva reserva desde el {formatShortDate(selectedDayInfo.dateStr)} (Entrada PARCIAL)
+                    </span>
+                  </button>
+                )}
+
+                {!selectedDayInfo.occupancy.morningOccupied && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const end = selectedDayInfo.dateStr;
+                      const start = format(subDays(parseISO(end), 2), 'yyyy-MM-dd');
+                      setEditingBooking(null);
+                      setPrefillData({
+                        start_date: start,
+                        end_date: end,
+                        start_availability: 'full',
+                        end_availability: 'partial',
+                      });
+                      setIsModalOpen(true);
+                    }}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold shadow-sm transition-colors"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>
+                      Nueva reserva hasta el {formatShortDate(selectedDayInfo.dateStr)} (Salida PARCIAL)
+                    </span>
+                  </button>
+                )}
               </div>
-              <div className="flex items-center gap-2">
-                <span className="w-3.5 h-3.5 rounded-full bg-rose-100 border border-rose-400" />
-                <span>Reservado</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-3.5 h-3.5 rounded-full border-2 border-amber-500" />
-                <span>Día actual (Hoy)</span>
-              </div>
+            )}
+
+            {/* Shared Visual Legend (without past-day grey since admin views all dates) */}
+            <div className="mt-6">
+              <CalendarLegend showPast={false} />
             </div>
           </div>
 
@@ -303,7 +536,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
                     className="p-4 rounded-2xl border border-sand-200 bg-sand-50/50 hover:bg-sand-50 flex items-start justify-between gap-3 transition-colors"
                   >
                     <div>
-                      <div className="flex items-center gap-2 mb-1.5">
+                      <div className="flex flex-wrap items-center gap-2 mb-1.5">
                         {renderBadge(b.status)}
                         <span className="text-xs text-timber-500 font-medium">
                           {getNightsCount(b.start_date, b.end_date)}
@@ -312,8 +545,9 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
                       <p className="text-sm font-bold text-timber-950">
                         {formatShortDate(b.start_date)} → {formatShortDate(b.end_date)}
                       </p>
+                      {renderPartialIndicators(b)}
                       {b.notes && (
-                        <p className="text-xs text-timber-600 mt-1 line-clamp-2 italic">
+                        <p className="text-xs text-timber-600 mt-1.5 line-clamp-2 italic">
                           "{b.notes}"
                         </p>
                       )}
@@ -324,7 +558,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
                         type="button"
                         onClick={() => {
                           setEditingBooking(b);
-                          setPrefillDates(undefined);
+                          setPrefillData(undefined);
                           setIsModalOpen(true);
                         }}
                         className="p-2 rounded-xl text-timber-600 hover:text-timber-900 hover:bg-white border border-transparent hover:border-sand-200 transition-colors"
@@ -432,7 +666,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredBookings.map((booking) => {
                 const isPast = booking.end_date < todayStr;
-                const isCurrent = booking.start_date <= todayStr && todayStr < booking.end_date;
+                const isCurrent = booking.start_date <= todayStr && todayStr <= booking.end_date;
 
                 return (
                   <div
@@ -469,6 +703,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
                         <p className="text-xs text-timber-500">
                           hasta el {formatDisplayDate(booking.end_date)}
                         </p>
+                        {renderPartialIndicators(booking)}
                       </div>
 
                       {/* Notes Section */}
@@ -493,7 +728,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
                           type="button"
                           onClick={() => {
                             setEditingBooking(booking);
-                            setPrefillDates(undefined);
+                            setPrefillData(undefined);
                             setIsModalOpen(true);
                           }}
                           className="px-3 py-1.5 rounded-lg border border-sand-200 text-timber-700 hover:text-timber-950 hover:bg-sand-50 text-xs font-medium inline-flex items-center gap-1 transition-colors"
@@ -512,7 +747,6 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
                         </button>
                       </div>
                     </div>
-
                   </div>
                 );
               })}
@@ -529,14 +763,19 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
         onClose={() => {
           setIsModalOpen(false);
           setEditingBooking(null);
-          setPrefillDates(undefined);
+          setPrefillData(undefined);
         }}
         initialBooking={editingBooking}
         existingBookings={bookings}
-        initialStartDate={prefillDates?.start_date}
-        initialEndDate={prefillDates?.end_date}
+        initialStartDate={prefillData?.start_date}
+        initialEndDate={prefillData?.end_date}
+        initialStartAvailability={prefillData?.start_availability}
+        initialEndAvailability={prefillData?.end_availability}
         onSave={async (bookingInput: BookingInput, id?: string) => {
           const res = await onSaveBooking(bookingInput, id);
+          if (res.success) {
+            setSelectedDayStr(null);
+          }
           return res.success;
         }}
       />
@@ -549,7 +788,7 @@ export const AdminBookings: React.FC<AdminBookingsProps> = ({
         title="Eliminar Reserva"
         message={
           deletingBooking
-            ? `¿Estás seguro de que deseas eliminar la reserva del ${formatShortDate(deletingBooking.start_date)} al ${formatShortDate(deletingBooking.end_date)}? Esta acción liberará estas fechas en el calendario inmediatamente.`
+            ? `¿Estás seguro de que deseas eliminar la reserva del ${formatShortDate(deletingBooking.start_date)} al ${formatShortDate(deletingBooking.end_date)}? Esta acción liberará sus franjas en el calendario inmediatamente.`
             : ''
         }
         confirmLabel="Sí, eliminar definitivamente"

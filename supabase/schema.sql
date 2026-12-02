@@ -36,10 +36,16 @@ CREATE TABLE IF NOT EXISTS public.bookings (
     start_date DATE NOT NULL,
     end_date DATE NOT NULL,
     status TEXT NOT NULL DEFAULT 'booked' CHECK (status IN ('booked', 'blocked', 'maintenance')),
+    start_availability TEXT NOT NULL DEFAULT 'full' CHECK (start_availability IN ('full', 'partial')),
+    end_availability TEXT NOT NULL DEFAULT 'full' CHECK (end_availability IN ('full', 'partial')),
     notes TEXT, -- Notas privadas solo para la propietaria
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT valid_dates CHECK (end_date >= start_date)
+    CONSTRAINT valid_dates CHECK (end_date >= start_date),
+    CONSTRAINT bookings_valid_half_day_range CHECK (
+        end_date > start_date
+        OR (end_date = start_date AND NOT (start_availability = 'partial' AND end_availability = 'partial'))
+    )
 );
 
 CREATE INDEX IF NOT EXISTS idx_bookings_dates ON public.bookings (start_date, end_date);

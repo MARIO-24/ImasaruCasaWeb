@@ -1,10 +1,18 @@
 export type BookingStatus = 'booked' | 'blocked' | 'maintenance';
+export type DayAvailabilityMode = 'full' | 'partial';
+export type DayVisualState =
+  | 'free'
+  | 'morning_free_afternoon_busy'
+  | 'morning_busy_afternoon_free'
+  | 'busy';
 
 export interface Booking {
   id: string;
   start_date: string; // YYYY-MM-DD
   end_date: string;   // YYYY-MM-DD
   status: BookingStatus;
+  start_availability?: DayAvailabilityMode; // 'full' (default) | 'partial'
+  end_availability?: DayAvailabilityMode;   // 'full' (default) | 'partial'
   notes?: string;
   created_at?: string;
   updated_at?: string;
@@ -14,7 +22,18 @@ export interface BookingInput {
   start_date: string;
   end_date: string;
   status: BookingStatus;
+  start_availability: DayAvailabilityMode;
+  end_availability: DayAvailabilityMode;
   notes?: string;
+}
+
+export interface DayOccupancy {
+  morningOccupied: boolean;
+  afternoonOccupied: boolean;
+  morningBookings: Booking[];
+  afternoonBookings: Booking[];
+  allBookings: Booking[];
+  visualState: DayVisualState;
 }
 
 export interface AdminProfile {

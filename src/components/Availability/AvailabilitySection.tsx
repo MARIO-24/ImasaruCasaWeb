@@ -112,7 +112,7 @@ export const AvailabilitySection: React.FC = () => {
             <div className="p-4 rounded-xl bg-sand-50 border border-sand-200/80 flex items-start gap-3 text-xs text-timber-700">
               <Info className="w-4 h-4 text-terracotta-600 flex-shrink-0 mt-0.5" />
               <p>
-                <b>¿Cómo reservar?</b> Una vez comprobada la disponibilidad en el calendario, contacta con nosotros vía WhatsApp o teléfono. Te confirmaremos el precio total y los detalles de tu estancia de forma personalizada.
+                <b>¿Cómo reservar?</b> Los días con media esfera verde indican disponibilidad de mañana (izquierda) o de tarde (derecha) para salidas o entradas en el mismo día. Contacta con nosotros vía WhatsApp o teléfono y te confirmaremos tu estancia de forma personalizada.
               </p>
             </div>
           </div>

@@ -1,5 +1,11 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { Booking, Review } from '../../types';
+import { Booking, DayAvailabilityMode, Review } from '../../types';
+import {
+  checkBookingOverlap,
+  hasBookingScheduleChanged,
+  normalizeAvailabilityMode,
+  validateBookingDates
+} from '../dates/calendarUtils';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -17,9 +23,34 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured()
   ? createClient(supabaseUrl as string, supabaseAnonKey as string)
   : null;
 
+function isMissingAvailabilityColumnError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = (error.message || '').toLowerCase();
+  return (
+    error.code === '42703' ||
+    msg.includes('start_availability') ||
+    msg.includes('end_availability')
+  );
+}
+
+function normalizeBookingRecord(row: Record<string, any>): Booking {
+  return {
+    id: row.id,
+    start_date: row.start_date,
+    end_date: row.end_date,
+    status: row.status,
+    start_availability: normalizeAvailabilityMode(row.start_availability),
+    end_availability: normalizeAvailabilityMode(row.end_availability),
+    notes: row.notes ?? undefined,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
 /**
  * Fetch availability bookings from Supabase
  * Strict: Never returns fake/mock data.
+ * Gracefully defaults start_availability/end_availability to 'full' for legacy schemas or rows.
  */
 export async function fetchBookings(startDate?: string, endDate?: string): Promise<{ data: Booking[] | null; error: Error | null }> {
   if (!supabase) {
@@ -30,24 +61,44 @@ export async function fetchBookings(startDate?: string, endDate?: string): Promi
   }
 
   try {
-    let query = supabase
-      .from('bookings')
-      .select('id, start_date, end_date, status, created_at, updated_at')
-      .order('start_date', { ascending: true });
+    const buildQuery = (columns: string) => {
+      let query = supabase!
+        .from('bookings')
+        .select(columns)
+        .order('start_date', { ascending: true });
 
-    if (startDate) {
-      query = query.gte('end_date', startDate);
-    }
-    if (endDate) {
-      query = query.lte('start_date', endDate);
+      if (startDate) {
+        query = query.gte('end_date', startDate);
+      }
+      if (endDate) {
+        query = query.lte('start_date', endDate);
+      }
+      return query;
+    };
+
+    const { data, error } = await buildQuery(
+      'id, start_date, end_date, status, start_availability, end_availability, created_at, updated_at'
+    );
+
+    if (error && isMissingAvailabilityColumnError(error)) {
+      const legacyRes = await buildQuery('id, start_date, end_date, status, created_at, updated_at');
+      if (legacyRes.error) {
+        return { data: null, error: new Error(legacyRes.error.message) };
+      }
+      return {
+        data: (legacyRes.data || []).map((row) => normalizeBookingRecord(row as Record<string, any>)),
+        error: null
+      };
     }
 
-    const { data, error } = await query;
     if (error) {
       return { data: null, error: new Error(error.message) };
     }
 
-    return { data: data as Booking[], error: null };
+    return {
+      data: (data || []).map((row) => normalizeBookingRecord(row as Record<string, any>)),
+      error: null
+    };
   } catch (err) {
     return { data: null, error: err instanceof Error ? err : new Error('Error de conexión con Supabase') };
   }
@@ -262,33 +313,89 @@ export async function fetchAllBookingsAdmin(): Promise<{ data: Booking[] | null;
   try {
     const { data, error } = await supabase
       .from('bookings')
-      .select('id, start_date, end_date, status, notes, created_at, updated_at')
+      .select('id, start_date, end_date, status, start_availability, end_availability, notes, created_at, updated_at')
       .order('start_date', { ascending: false });
+
+    if (error && isMissingAvailabilityColumnError(error)) {
+      const legacyRes = await supabase
+        .from('bookings')
+        .select('id, start_date, end_date, status, notes, created_at, updated_at')
+        .order('start_date', { ascending: false });
+
+      if (legacyRes.error) {
+        return { data: null, error: new Error(legacyRes.error.message) };
+      }
+
+      return {
+        data: (legacyRes.data || []).map((row) => normalizeBookingRecord(row as Record<string, any>)),
+        error: null
+      };
+    }
 
     if (error) {
       return { data: null, error: new Error(error.message) };
     }
 
-    return { data: data as Booking[], error: null };
+    return {
+      data: (data || []).map((row) => normalizeBookingRecord(row as Record<string, any>)),
+      error: null
+    };
   } catch (err) {
     return { data: null, error: err instanceof Error ? err : new Error('Error al consultar reservas.') };
   }
 }
 
 /**
- * Create a new booking
+ * Create a new booking with fresh half-day overlap verification.
  */
 export async function createBookingAdmin(booking: {
   start_date: string;
   end_date: string;
   status: 'booked' | 'blocked' | 'maintenance';
+  start_availability?: DayAvailabilityMode;
+  end_availability?: DayAvailabilityMode;
   notes?: string;
 }): Promise<{ data: Booking | null; error: Error | null }> {
   if (!supabase) {
     return { data: null, error: new Error('Supabase no está configurado.') };
   }
 
+  const startAvailability = normalizeAvailabilityMode(booking.start_availability);
+  const endAvailability = normalizeAvailabilityMode(booking.end_availability);
+
+  const dateValidation = validateBookingDates(
+    booking.start_date,
+    booking.end_date,
+    startAvailability,
+    endAvailability
+  );
+  if (!dateValidation.valid) {
+    return { data: null, error: new Error(dateValidation.error || 'Fechas inválidas.') };
+  }
+
   try {
+    // Re-check latest bookings from Supabase right before insert (defense-in-depth alongside DB trigger)
+    const { data: latestBookings, error: fetchErr } = await fetchAllBookingsAdmin();
+    if (fetchErr) {
+      return { data: null, error: new Error(`No se pudo verificar disponibilidad actual: ${fetchErr.message}`) };
+    }
+
+    const overlap = checkBookingOverlap(
+      booking.start_date,
+      booking.end_date,
+      latestBookings || [],
+      undefined,
+      startAvailability,
+      endAvailability
+    );
+
+    if (overlap.hasConflict) {
+      return {
+        data: null,
+        error: new Error(overlap.conflictDetails || 'Las franjas seleccionadas ya están ocupadas.')
+      };
+    }
+
     const { data, error } = await supabase
       .from('bookings')
       .insert([
@@ -296,6 +403,8 @@ export async function createBookingAdmin(booking: {
           start_date: booking.start_date,
           end_date: booking.end_date,
           status: booking.status,
+          start_availability: startAvailability,
+          end_availability: endAvailability,
           notes: booking.notes?.trim() || null,
         }
       ])
@@ -303,17 +412,25 @@ export async function createBookingAdmin(booking: {
       .single();
 
     if (error) {
+      if (isMissingAvailabilityColumnError(error)) {
+        return {
+          data: null,
+          error: new Error(
+            'Falta ejecutar la migración SQL (supabase/partial_availability_schema.sql) en Supabase para guardar opciones de día completo/parcial.'
+          )
+        };
+      }
       return { data: null, error: new Error(error.message) };
     }
 
-    return { data: data as Booking, error: null };
+    return { data: normalizeBookingRecord(data as Record<string, any>), error: null };
   } catch (err) {
     return { data: null, error: err instanceof Error ? err : new Error('Error al crear reserva.') };
   }
 }
 
 /**
- * Update an existing booking
+ * Update an existing booking with fresh half-day overlap verification (excluding itself).
  */
 export async function updateBookingAdmin(
   id: string,
@@ -321,6 +438,8 @@ export async function updateBookingAdmin(
     start_date?: string;
     end_date?: string;
     status?: 'booked' | 'blocked' | 'maintenance';
+    start_availability?: DayAvailabilityMode;
+    end_availability?: DayAvailabilityMode;
     notes?: string;
   }
 ): Promise<{ data: Booking | null; error: Error | null }> {
@@ -329,12 +448,69 @@ export async function updateBookingAdmin(
   }
 
   try {
+    // Re-check latest bookings from Supabase right before update, excluding self (`id`)
+    const { data: latestBookings, error: fetchErr } = await fetchAllBookingsAdmin();
+    if (fetchErr) {
+      return { data: null, error: new Error(`No se pudo verificar disponibilidad actual: ${fetchErr.message}`) };
+    }
+
+    const currentRecord = (latestBookings || []).find((b) => b.id === id);
+    const effectiveStart = booking.start_date ?? currentRecord?.start_date ?? '';
+    const effectiveEnd = booking.end_date ?? currentRecord?.end_date ?? '';
+    const effectiveStartAvail = normalizeAvailabilityMode(
+      booking.start_availability ?? currentRecord?.start_availability
+    );
+    const effectiveEndAvail = normalizeAvailabilityMode(
+      booking.end_availability ?? currentRecord?.end_availability
+    );
+    const effectiveStatus = booking.status ?? currentRecord?.status ?? 'booked';
+
+    const scheduleChanged =
+      !currentRecord ||
+      hasBookingScheduleChanged(currentRecord, {
+        start_date: effectiveStart,
+        end_date: effectiveEnd,
+        start_availability: effectiveStartAvail,
+        end_availability: effectiveEndAvail,
+        status: effectiveStatus,
+      });
+
+    if (scheduleChanged) {
+      const dateValidation = validateBookingDates(
+        effectiveStart,
+        effectiveEnd,
+        effectiveStartAvail,
+        effectiveEndAvail
+      );
+      if (!dateValidation.valid) {
+        return { data: null, error: new Error(dateValidation.error || 'Fechas inválidas.') };
+      }
+
+      const overlap = checkBookingOverlap(
+        effectiveStart,
+        effectiveEnd,
+        latestBookings || [],
+        id,
+        effectiveStartAvail,
+        effectiveEndAvail
+      );
+
+      if (overlap.hasConflict) {
+        return {
+          data: null,
+          error: new Error(overlap.conflictDetails || 'Las franjas seleccionadas ya están ocupadas por otra reserva.')
+        };
+      }
+    }
+
     const updatePayload: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
     };
     if (booking.start_date !== undefined) updatePayload.start_date = booking.start_date;
     if (booking.end_date !== undefined) updatePayload.end_date = booking.end_date;
     if (booking.status !== undefined) updatePayload.status = booking.status;
+    if (booking.start_availability !== undefined) updatePayload.start_availability = effectiveStartAvail;
+    if (booking.end_availability !== undefined) updatePayload.end_availability = effectiveEndAvail;
     if (booking.notes !== undefined) updatePayload.notes = booking.notes?.trim() || null;
 
     const { data, error } = await supabase
@@ -345,10 +521,18 @@ export async function updateBookingAdmin(
       .single();
 
     if (error) {
+      if (isMissingAvailabilityColumnError(error)) {
+        return {
+          data: null,
+          error: new Error(
+            'Falta ejecutar la migración SQL (supabase/partial_availability_schema.sql) en Supabase para guardar opciones de día completo/parcial.'
+          )
+        };
+      }
       return { data: null, error: new Error(error.message) };
     }
 
-    return { data: data as Booking, error: null };
+    return { data: normalizeBookingRecord(data as Record<string, any>), error: null };
   } catch (err) {
     return { data: null, error: err instanceof Error ? err : new Error('Error al actualizar reserva.') };
   }

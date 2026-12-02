@@ -12,7 +12,12 @@ import {
   Loader2 
 } from 'lucide-react';
 import { Booking, Review } from '../../types';
-import { formatDisplayDate } from '../../lib/dates/calendarUtils';
+import {
+  dateToYmd,
+  formatDisplayDate,
+  getDayOccupancy,
+  normalizeAvailabilityMode
+} from '../../lib/dates/calendarUtils';
 
 export interface AdminDashboardProps {
   bookings: Booking[];
@@ -31,16 +36,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onNavigate,
   loading = false,
 }) => {
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = dateToYmd(new Date());
 
-  // 1. Check today's occupancy status
-  const todayBooking = bookings.find((b) => {
-    return b.start_date <= todayStr && todayStr < b.end_date;
-  });
+  // 1. Check today's half-day occupancy status
+  const todayOccupancy = getDayOccupancy(todayStr, bookings);
+  const todayBooking = todayOccupancy.allBookings[0];
 
-  // 2. Upcoming bookings (end_date > todayStr), sorted chronologically ascending
+  // 2. Upcoming bookings (end_date >= todayStr), sorted chronologically ascending
   const upcomingBookings = bookings
-    .filter((b) => b.end_date > todayStr)
+    .filter((b) => b.end_date >= todayStr)
     .sort((a, b) => a.start_date.localeCompare(b.start_date));
 
   const nextArrival = upcomingBookings.find((b) => b.start_date >= todayStr);
@@ -49,7 +53,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const pendingReviews = reviews.filter((r) => !r.approved);
   const approvedReviews = reviews.filter((r) => r.approved);
 
-  const renderStatusBadge = () => {
+  const renderStatusBadge = (status?: Booking['status']) => {
+    if (status === 'blocked') {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900 border border-amber-200">
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+          Bloqueo manual
+        </span>
+      );
+    }
+    if (status === 'maintenance') {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-800 border border-slate-200">
+          <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
+          Mantenimiento
+        </span>
+      );
+    }
     return (
       <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-100 text-rose-800 border border-rose-200">
         <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
@@ -85,12 +105,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
                 <div>
                   <h2 className="text-xl sm:text-2xl font-serif font-bold text-timber-950 flex flex-wrap items-center gap-2 sm:gap-3">
-                    Casa Ocupada
-                    {renderStatusBadge()}
+                    {todayOccupancy.visualState === 'busy'
+                      ? 'Casa Ocupada'
+                      : todayOccupancy.visualState === 'morning_free_afternoon_busy'
+                      ? 'Mañana libre · Tarde ocupada'
+                      : 'Mañana ocupada · Tarde libre'}
+                    {renderStatusBadge(todayBooking.status)}
                   </h2>
                   <p className="text-xs sm:text-sm text-timber-600 mt-0.5">
-                    Desde el {formatDisplayDate(todayBooking.start_date)} hasta el {formatDisplayDate(todayBooking.end_date)}
-                    {todayBooking.notes ? ` • "${todayBooking.notes}"` : ''}
+                    {todayOccupancy.allBookings.length > 1
+                      ? `${todayOccupancy.allBookings.length} reservas coinciden hoy (salida por la mañana y entrada por la tarde).`
+                      : `Desde el ${formatDisplayDate(todayBooking.start_date)} hasta el ${formatDisplayDate(todayBooking.end_date)}${todayBooking.notes ? ` • "${todayBooking.notes}"` : ''}`}
                   </p>
                 </div>
               </div>
@@ -248,7 +273,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             ) : (
               <div className="divide-y divide-sand-100">
                 {upcomingBookings.slice(0, 5).map((booking) => {
-                  const isCurrent = booking.start_date <= todayStr && todayStr < booking.end_date;
+                  const isCurrent = booking.start_date <= todayStr && todayStr <= booking.end_date;
+                  const hasPartial =
+                    normalizeAvailabilityMode(booking.start_availability) === 'partial' ||
+                    normalizeAvailabilityMode(booking.end_availability) === 'partial';
                   return (
                     <div
                       key={booking.id}
@@ -256,14 +284,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     >
                       <div className="flex items-start gap-3">
                         <div className="mt-0.5">
-                          {renderStatusBadge()}
+                          {renderStatusBadge(booking.status)}
                         </div>
                         <div>
-                          <div className="text-sm font-semibold text-timber-900 flex items-center gap-2">
+                          <div className="text-sm font-semibold text-timber-900 flex flex-wrap items-center gap-2">
                             <span>{formatDisplayDate(booking.start_date)} → {formatDisplayDate(booking.end_date)}</span>
                             {isCurrent && (
                               <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">
                                 En curso
+                              </span>
+                            )}
+                            {hasPartial && (
+                              <span className="text-[10px] font-semibold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                                Con día parcial
                               </span>
                             )}
                           </div>

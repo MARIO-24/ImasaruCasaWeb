@@ -1,13 +1,22 @@
-import React, { useState, useEffect } from 'react';
-import { X, Calendar, AlertCircle, AlertTriangle, Save, Loader2 } from 'lucide-react';
-import { Booking, BookingInput } from '../../types';
-import { checkBookingOverlap, formatShortDate } from '../../lib/dates/calendarUtils';
+import React, { useState, useEffect, useMemo } from 'react';
+import { X, Calendar, AlertCircle, Save, Loader2, LogIn, LogOut } from 'lucide-react';
+import { Booking, BookingInput, DayAvailabilityMode } from '../../types';
+import {
+  checkBookingOverlap,
+  dateToYmd,
+  hasBookingScheduleChanged,
+  normalizeAvailabilityMode,
+  validateBookingDates
+} from '../../lib/dates/calendarUtils';
+import { MiniSplitCircle } from '../../components/Availability/SplitDayCircle';
 
 export interface BookingModalProps {
   isOpen: boolean;
   initialBooking?: Booking | null;
   initialStartDate?: string;
   initialEndDate?: string;
+  initialStartAvailability?: DayAvailabilityMode;
+  initialEndAvailability?: DayAvailabilityMode;
   existingBookings: Booking[];
   onSave: (booking: BookingInput, id?: string) => Promise<boolean>;
   onClose: () => void;
@@ -18,16 +27,19 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   initialBooking,
   initialStartDate,
   initialEndDate,
+  initialStartAvailability,
+  initialEndAvailability,
   existingBookings,
   onSave,
   onClose,
 }) => {
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [startAvailability, setStartAvailability] = useState<DayAvailabilityMode>('full');
+  const [endAvailability, setEndAvailability] = useState<DayAvailabilityMode>('full');
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [overlapWarning, setOverlapWarning] = useState<string | null>(null);
 
   // Sync state when modal opens or initialBooking changes
   useEffect(() => {
@@ -36,69 +48,108 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     if (initialBooking) {
       setStartDate(initialBooking.start_date);
       setEndDate(initialBooking.end_date);
+      setStartAvailability(normalizeAvailabilityMode(initialBooking.start_availability));
+      setEndAvailability(normalizeAvailabilityMode(initialBooking.end_availability));
       setNotes(initialBooking.notes || '');
     } else {
-      const today = new Date().toISOString().split('T')[0];
+      const today = dateToYmd(new Date());
       setStartDate(initialStartDate || today);
       setEndDate(initialEndDate || initialStartDate || today);
+      setStartAvailability(initialStartAvailability || 'full');
+      setEndAvailability(initialEndAvailability || 'full');
       setNotes('');
     }
     setErrorMessage(null);
-    setOverlapWarning(null);
-  }, [isOpen, initialBooking, initialStartDate, initialEndDate]);
+  }, [
+    isOpen,
+    initialBooking,
+    initialStartDate,
+    initialEndDate,
+    initialStartAvailability,
+    initialEndAvailability,
+  ]);
 
-  // Check for conflicts whenever dates change
-  useEffect(() => {
-    if (!startDate || !endDate) {
-      setOverlapWarning(null);
-      return;
+  // Determine if editing an existing booking without changing dates, availability or status (notes-only edit)
+  const isScheduleUnchanged = useMemo(() => {
+    if (!initialBooking) return false;
+    return !hasBookingScheduleChanged(initialBooking, {
+      start_date: startDate,
+      end_date: endDate,
+      start_availability: startAvailability,
+      end_availability: endAvailability,
+      status: initialBooking.status,
+    });
+  }, [initialBooking, startDate, endDate, startAvailability, endAvailability]);
+
+  // Live validation for dates & half-day overlaps
+  const availabilityCheck = useMemo(() => {
+    if (!startDate || !endDate || isScheduleUnchanged) {
+      return { hasConflict: false, conflictDetails: undefined, invalidReason: undefined };
     }
-
-    if (endDate < startDate) {
-      setOverlapWarning(null);
-      return;
-    }
-
-    const { hasConflict, conflictingBooking } = checkBookingOverlap(
+    return checkBookingOverlap(
       startDate,
       endDate,
       existingBookings,
-      initialBooking?.id
+      initialBooking?.id,
+      startAvailability,
+      endAvailability
     );
-
-    if (hasConflict && conflictingBooking) {
-      setOverlapWarning(
-        `Atención: Las fechas seleccionadas coinciden o se solapan con otra reserva existente (${formatShortDate(conflictingBooking.start_date)} - ${formatShortDate(conflictingBooking.end_date)}).`
-      );
-    } else {
-      setOverlapWarning(null);
-    }
-  }, [startDate, endDate, existingBookings, initialBooking]);
+  }, [
+    startDate,
+    endDate,
+    startAvailability,
+    endAvailability,
+    existingBookings,
+    initialBooking,
+    isScheduleUnchanged,
+  ]);
 
   // Handle ESC key to close
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !isSubmitting) onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, isSubmitting, onClose]);
 
   if (!isOpen) return null;
+
+  const isManualBlock =
+    initialBooking?.status === 'blocked' || initialBooking?.status === 'maintenance';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
 
-    if (!startDate || !endDate) {
-      setErrorMessage('Por favor selecciona las fechas de entrada y salida.');
+    const validation = validateBookingDates(
+      startDate,
+      endDate,
+      startAvailability,
+      endAvailability
+    );
+    if (!validation.valid) {
+      setErrorMessage(validation.error || 'Por favor revisa las fechas seleccionadas.');
       return;
     }
 
-    if (endDate < startDate) {
-      setErrorMessage('La fecha de salida no puede ser anterior a la fecha de entrada.');
-      return;
+    if (!isScheduleUnchanged) {
+      const overlap = checkBookingOverlap(
+        startDate,
+        endDate,
+        existingBookings,
+        initialBooking?.id,
+        startAvailability,
+        endAvailability
+      );
+      if (overlap.hasConflict) {
+        setErrorMessage(
+          overlap.conflictDetails ||
+            'No se puede guardar: existe un solapamiento con otra reserva en esas franjas.'
+        );
+        return;
+      }
     }
 
     setIsSubmitting(true);
@@ -106,7 +157,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       const payload: BookingInput = {
         start_date: startDate,
         end_date: endDate,
-        status: 'booked',
+        // Preserve existing status (e.g. manual 'blocked' or 'maintenance') when editing
+        status: initialBooking?.status ?? 'booked',
+        start_availability: startAvailability,
+        end_availability: endAvailability,
         notes: notes.trim() || undefined,
       };
 
@@ -147,15 +201,21 @@ export const BookingModal: React.FC<BookingModalProps> = ({
           </div>
           <div>
             <h3 className="font-serif text-xl sm:text-2xl font-bold text-timber-950">
-              {initialBooking ? 'Editar Reserva' : 'Nueva Reserva'}
+              {initialBooking
+                ? isManualBlock
+                  ? 'Editar Bloqueo Manual'
+                  : 'Editar Reserva'
+                : 'Nueva Reserva'}
             </h3>
             <p className="text-xs text-timber-500">
-              {initialBooking ? 'Modifica las fechas o notas de la reserva' : 'Selecciona las fechas de entrada y salida para reservar la casa'}
+              {initialBooking
+                ? 'Modifica las fechas, el tipo de entrada/salida o las notas'
+                : 'Elige las fechas y marca si la entrada y la salida son completas o parciales'}
             </p>
           </div>
         </div>
 
-        {/* Error notification */}
+        {/* Submission Error notification */}
         {errorMessage && (
           <div className="mb-4 p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm flex items-start gap-2.5">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -163,48 +223,193 @@ export const BookingModal: React.FC<BookingModalProps> = ({
           </div>
         )}
 
-        {/* Overlap Warning notification */}
-        {overlapWarning && (
-          <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 text-xs sm:text-sm flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-            <span>{overlapWarning}</span>
+        {/* Live Overlap / Invalid Range Blocker */}
+        {availabilityCheck.hasConflict && availabilityCheck.conflictDetails && (
+          <div className="mb-4 p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs sm:text-sm flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">No disponible en esas franjas</p>
+              <p className="mt-0.5">{availabilityCheck.conflictDetails}</p>
+            </div>
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {/* Dates Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="startDateInput" className="block text-xs font-bold uppercase tracking-wider text-timber-700 mb-1.5">
-                Fecha de Entrada
-              </label>
-              <input
-                id="startDateInput"
-                type="date"
-                required
-                value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-sand-300 text-sm bg-sand-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-terracotta-500 font-medium text-timber-900"
-              />
+          {/* Entry & Exit Distinct Blocks */}
+          <div className="space-y-3">
+            {/* BLOQUE 1: ENTRADA */}
+            <div className="p-4 rounded-2xl bg-sand-50/90 border border-sand-200/90 space-y-3">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-sand-200/70">
+                <div className="flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center">
+                    <LogIn className="w-3.5 h-3.5" />
+                  </span>
+                  <span className="text-xs font-bold uppercase tracking-wider text-timber-900">
+                    Entrada
+                  </span>
+                </div>
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-timber-600">
+                  <MiniSplitCircle
+                    visualState={
+                      startAvailability === 'full'
+                        ? 'busy'
+                        : 'morning_free_afternoon_busy'
+                    }
+                  />
+                  <span>
+                    {startAvailability === 'full' ? 'Día completo' : 'Entrada parcial'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label
+                    htmlFor="startDateInput"
+                    className="block text-[11px] font-semibold uppercase tracking-wider text-timber-600 mb-1"
+                  >
+                    Fecha de entrada
+                  </label>
+                  <input
+                    id="startDateInput"
+                    type="date"
+                    required
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="w-full h-[42px] px-3 rounded-xl border border-sand-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-terracotta-500 font-medium text-timber-900"
+                  />
+                </div>
+
+                <div>
+                  <span className="block text-[11px] font-semibold uppercase tracking-wider text-timber-600 mb-1">
+                    Disponibilidad
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-label="Disponibilidad del día de entrada"
+                    className="grid grid-cols-2 gap-1 h-[42px] bg-sand-200/80 p-1 rounded-xl"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={startAvailability === 'full'}
+                      onClick={() => setStartAvailability('full')}
+                      className={`flex items-center justify-center rounded-lg text-xs font-bold tracking-wide transition-all ${
+                        startAvailability === 'full'
+                          ? 'bg-timber-900 text-white shadow-sm'
+                          : 'text-timber-700 hover:bg-white/70 hover:text-timber-950'
+                      }`}
+                    >
+                      COMPLETO
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={startAvailability === 'partial'}
+                      onClick={() => setStartAvailability('partial')}
+                      className={`flex items-center justify-center rounded-lg text-xs font-bold tracking-wide transition-all ${
+                        startAvailability === 'partial'
+                          ? 'bg-terracotta-600 text-white shadow-sm'
+                          : 'text-timber-700 hover:bg-white/70 hover:text-timber-950'
+                      }`}
+                    >
+                      PARCIAL
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div>
-              <label htmlFor="endDateInput" className="block text-xs font-bold uppercase tracking-wider text-timber-700 mb-1.5">
-                Fecha de Salida
-              </label>
-              <input
-                id="endDateInput"
-                type="date"
-                required
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-sand-300 text-sm bg-sand-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-terracotta-500 font-medium text-timber-900"
-              />
+
+            {/* BLOQUE 2: SALIDA */}
+            <div className="p-4 rounded-2xl bg-sand-50/90 border border-sand-200/90 space-y-3">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-sand-200/70">
+                <div className="flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center">
+                    <LogOut className="w-3.5 h-3.5" />
+                  </span>
+                  <span className="text-xs font-bold uppercase tracking-wider text-timber-900">
+                    Salida
+                  </span>
+                </div>
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-timber-600">
+                  <MiniSplitCircle
+                    visualState={
+                      endAvailability === 'full'
+                        ? 'busy'
+                        : 'morning_busy_afternoon_free'
+                    }
+                  />
+                  <span>
+                    {endAvailability === 'full' ? 'Día completo' : 'Salida parcial'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label
+                    htmlFor="endDateInput"
+                    className="block text-[11px] font-semibold uppercase tracking-wider text-timber-600 mb-1"
+                  >
+                    Fecha de salida
+                  </label>
+                  <input
+                    id="endDateInput"
+                    type="date"
+                    required
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="w-full h-[42px] px-3 rounded-xl border border-sand-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-terracotta-500 font-medium text-timber-900"
+                  />
+                </div>
+
+                <div>
+                  <span className="block text-[11px] font-semibold uppercase tracking-wider text-timber-600 mb-1">
+                    Disponibilidad
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-label="Disponibilidad del día de salida"
+                    className="grid grid-cols-2 gap-1 h-[42px] bg-sand-200/80 p-1 rounded-xl"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={endAvailability === 'full'}
+                      onClick={() => setEndAvailability('full')}
+                      className={`flex items-center justify-center rounded-lg text-xs font-bold tracking-wide transition-all ${
+                        endAvailability === 'full'
+                          ? 'bg-timber-900 text-white shadow-sm'
+                          : 'text-timber-700 hover:bg-white/70 hover:text-timber-950'
+                      }`}
+                    >
+                      COMPLETO
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={endAvailability === 'partial'}
+                      onClick={() => setEndAvailability('partial')}
+                      className={`flex items-center justify-center rounded-lg text-xs font-bold tracking-wide transition-all ${
+                        endAvailability === 'partial'
+                          ? 'bg-terracotta-600 text-white shadow-sm'
+                          : 'text-timber-700 hover:bg-white/70 hover:text-timber-950'
+                      }`}
+                    >
+                      PARCIAL
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
           {/* Notes / Details */}
           <div>
-            <label htmlFor="notesInput" className="block text-xs font-bold uppercase tracking-wider text-timber-700 mb-1.5">
+            <label
+              htmlFor="notesInput"
+              className="block text-xs font-bold uppercase tracking-wider text-timber-700 mb-1.5"
+            >
               Notas de la Reserva (Uso Privado)
             </label>
             <textarea
@@ -232,8 +437,8 @@ export const BookingModal: React.FC<BookingModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
-              className="px-5 py-2.5 rounded-xl bg-timber-900 hover:bg-terracotta-600 text-white text-xs sm:text-sm font-semibold shadow-md inline-flex items-center gap-2 transition-colors disabled:opacity-50"
+              disabled={isSubmitting || availabilityCheck.hasConflict}
+              className="px-5 py-2.5 rounded-xl bg-timber-900 hover:bg-terracotta-600 text-white text-xs sm:text-sm font-semibold shadow-md inline-flex items-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isSubmitting ? (
                 <>
